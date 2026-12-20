@@ -808,28 +808,42 @@ Result<Spawned> spawn_in(const Plan& plan, const Command& cmd, const cgroup::Gro
     // 'P' so it cannot be confused with the broker handoff or a failure
     // report. MSG_PEEK: if the first message is not ours, leave it for the
     // read below untouched.
+    //
+    // The peek carries NO control buffer, and that is load-bearing. On Linux
+    // a MSG_PEEK over AF_UNIX does not merely look at SCM_RIGHTS: it dups the
+    // passed files and INSTALLS them in our table (scm_fp_dup + scm_detach_fds),
+    // and the real recvmsg below installs them a second time. The peeked copy
+    // had no owner, so every spawn leaked one descriptor -- the proxy listener
+    // (which also pinned the dead guest's netns), or the seccomp listener when
+    // the first message was the broker handoff -- until a long session hit
+    // EMFILE and the next spawn failed at its first socketpair (issue #158).
+    // With msg_control == NULL the kernel installs nothing and only flags
+    // MSG_CTRUNC; the tag bytes are all the peek needs.
     if (plan.has(OpCode::loopback_up)) {
         char tag[11] = {};
         struct iovec piov{};
         piov.iov_base = tag;
         piov.iov_len = sizeof tag;
-        union {
-            char buf[CMSG_SPACE(sizeof(int))];
-            struct cmsghdr align;
-        } pu{};
-        struct msghdr pmsg{};
-        pmsg.msg_iov = &piov;
-        pmsg.msg_iovlen = 1;
-        pmsg.msg_control = pu.buf;
-        pmsg.msg_controllen = sizeof pu.buf;
+        struct msghdr peek{};
+        peek.msg_iov = &piov;
+        peek.msg_iovlen = 1;
         ssize_t pn;
-        do pn = ::recvmsg(report[0], &pmsg, MSG_PEEK);
+        do pn = ::recvmsg(report[0], &peek, MSG_PEEK);
         while (pn < 0 && errno == EINTR);
         if (pn == sizeof tag && tag[0] == 'P') {
-            // ours: take it for real this time.
+            // ours: take it for real this time, descriptor and all.
+            union {
+                char buf[CMSG_SPACE(sizeof(int))];
+                struct cmsghdr align;
+            } pu{};
+            struct msghdr pmsg{};
+            pmsg.msg_iov = &piov;
+            pmsg.msg_iovlen = 1;
+            pmsg.msg_control = pu.buf;
             pmsg.msg_controllen = sizeof pu.buf;
-            pmsg.msg_flags = 0;
-            do pn = ::recvmsg(report[0], &pmsg, 0);
+            // CLOEXEC from the moment it lands: the caller may fork on another
+            // thread before it adopts this, and the copy must not ride along.
+            do pn = ::recvmsg(report[0], &pmsg, MSG_CMSG_CLOEXEC);
             while (pn < 0 && errno == EINTR);
             if (pn == sizeof tag && !(pmsg.msg_flags & MSG_CTRUNC))
                 if (struct cmsghdr* cm = CMSG_FIRSTHDR(&pmsg);
@@ -859,7 +873,7 @@ Result<Spawned> spawn_in(const Plan& plan, const Command& cmd, const cgroup::Gro
         msg.msg_iovlen = 1;
         msg.msg_control = u.buf;
         msg.msg_controllen = sizeof u.buf;
-        do n = ::recvmsg(report[0], &msg, 0); while (n < 0 && errno == EINTR);
+        do n = ::recvmsg(report[0], &msg, MSG_CMSG_CLOEXEC); while (n < 0 && errno == EINTR);
         // the shepherd sends exactly one SCM_RIGHTS message carrying one fd,
         // so read that header and check it fully instead of walking a list.
         // a truncated control buffer means the fd was dropped: treat as none.
@@ -887,12 +901,16 @@ Result<Spawned> spawn_in(const Plan& plan, const Command& cmd, const cgroup::Gro
         ::waitpid(static_cast<pid_t>(pid), &status, 0);
         if (pidfd >= 0) ::close(pidfd);
         if (proxy_fd >= 0) ::close(proxy_fd);
+        if (received_fd >= 0) ::close(received_fd);
         f.mech[sizeof(f.mech) - 1] = '\0';
         return std::unexpected(Error{f.stage == 0 ? static_cast<Errc>(f.code) : Errc::spawn_failed,
                                      f.stage == 0 ? static_mechanism(f.mech) : "execve",
                                      f.sys_errno});
     }
 
+    // a descriptor that arrived without the one-byte handoff framing is not a
+    // listener we can vouch for; nobody would ever close it.
+    if (received_fd >= 0) ::close(received_fd);
     return Spawned{static_cast<int>(pid), pidfd, -1, proxy_fd, proxy_port, proxy_netns_ino};
 }
 
