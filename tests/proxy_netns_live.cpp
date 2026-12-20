@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <poll.h>
 #include <string>
 #include <sys/socket.h>
@@ -29,6 +30,18 @@ using namespace clay;
 using namespace clay::test;
 
 namespace {
+
+// how many descriptors this process holds. opendir's own fd is counted both
+// times, so it cancels out of a before/after comparison.
+int open_fds() {
+    DIR* d = ::opendir("/proc/self/fd");
+    if (!d) return -1;
+    int n = 0;
+    while (const dirent* e = ::readdir(d))
+        if (e->d_name[0] != '.') ++n;
+    ::closedir(d);
+    return n;
+}
 
 // the guest side: read the port from fd 4 (the supervisor only learns it
 // after the plan has run, so it cannot be an argv value), connect to
@@ -135,6 +148,12 @@ int main(int argc, char** argv) {
 
     // the guest reads the port from fd 4: the kernel only picks it while the
     // plan is being applied, so it cannot be baked into argv.
+    //
+    // counted first: once the caller has closed what spawn() handed it, the
+    // table must be exactly as it was. A MSG_PEEK over the report socket used
+    // to install a second copy of the listener that nobody owned -- one fd
+    // per spawn, until a long xibe session hit EMFILE (issue #158).
+    const int fds_before = open_fds();
     int out[2], portpipe[2];
     if (::pipe(out) < 0) return finish("proxy_netns_live");
     if (::pipe(portpipe) < 0) return finish("proxy_netns_live");
@@ -212,8 +231,13 @@ int main(int argc, char** argv) {
     ::waitpid(sp->pid, &status, 0);
     if (sp->proxy_listen_fd >= 0) ::close(sp->proxy_listen_fd);
     if (sp->pidfd >= 0) ::close(sp->pidfd);
+    if (sp->notify_fd >= 0) ::close(sp->notify_fd);   // caller-owned too
     std::printf("guest said: %s", guest_out.c_str());
     CHECK(guest_out.find("guest-got:ok") != std::string::npos);
+
+    const int fds_after = open_fds();
+    std::printf("open descriptors: before=%d after=%d\n", fds_before, fds_after);
+    CHECK(fds_before >= 0 && fds_after == fds_before);
 
     return finish("proxy_netns_live");
 }
