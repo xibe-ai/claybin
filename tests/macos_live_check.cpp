@@ -12,10 +12,13 @@
 #include "claybin/policy/shapes.hpp"
 
 #if defined(__APPLE__)
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <cstdio>
+#include <cstdlib>
+#include <string>
 #endif
 
 using namespace clay;
@@ -87,6 +90,42 @@ int main() {
     // and the denied write must not have happened
     CHECK(::access("/etc/claybin_should_not_exist", F_OK) != 0);
     ::unlink("/private/tmp/claybin_live_ok");
+
+    // -- a read-only dir inside a writable one stays read-only -------------
+    // the shape of <workspace>/.git/hooks: SBPL allows add up, so without an
+    // explicit deny the workspace's file-write* covered the hooks and a
+    // shell redirect planted one git then ran outside the box.
+    {
+        char ws_tmpl[] = "/private/tmp/claybin_ws_XXXXXX";
+        if (const char* ws = ::mkdtemp(ws_tmpl)) {
+            const std::string w = ws, hooks = w + "/hooks";
+            ::mkdir(hooks.c_str(), 0700);
+            // mounts only: with any mount present, fs grants are MET with what
+            // the mounts imply, so a .read("/usr") here would vanish.
+            auto hp = Policy<Draft>{}
+                          .ro_bind("/usr", "/usr").ro_bind("/bin", "/bin")
+                          .ro_bind("/System", "/System")
+                          .bind(w, w)
+                          .ro_bind(hooks, hooks)
+                          .allow_fork().allow_exec()
+                          .seal();
+            auto hc = macos::compile(hp, host);
+            CHECK(hc.has_value());
+            if (hc) {
+                const std::string ok = "echo x > " + w + "/a";
+                const std::string no = "echo x > " + hooks + "/post-commit";
+                const std::string rd = "ls " + hooks;
+                CHECK_EQ(run_in(*hc, ok.c_str()), 0);
+                CHECK(run_in(*hc, no.c_str()) != 0);
+                CHECK_EQ(run_in(*hc, rd.c_str()), 0);
+                CHECK(::access((hooks + "/post-commit").c_str(), F_OK) != 0);
+            }
+            ::unlink((w + "/a").c_str());
+            ::unlink((hooks + "/post-commit").c_str());
+            ::rmdir(hooks.c_str());
+            ::rmdir(w.c_str());
+        }
+    }
 
     // -- the read wall holds -----------------------------------------------
     // the guest was never granted the user's home directory.

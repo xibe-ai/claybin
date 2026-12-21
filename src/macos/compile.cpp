@@ -382,7 +382,9 @@ Result<Compiled> compile(const Policy<Sealed>& policy, const HostCapabilities& h
 
     if (host.sbpl_path_filters) {
         out.profile += "; filesystem authority, shallow to deep (SBPL is last-match-wins)\n";
-        for (const auto& g : effective.grants()) {
+        const auto& gs = effective.grants();
+        for (std::size_t gi = 0; gi < gs.size(); ++gi) {
+            const auto& g = gs[gi];
             const FileOps ops = to_file_ops(g.rights);
 
             // record the truncation BEFORE the empty-grant branch below. a
@@ -411,6 +413,33 @@ Result<Compiled> compile(const Policy<Sealed>& policy, const HostCapabilities& h
                 // able to read a binary is not being able to run it.
                 emit_rule(out.profile, "allow", "process-exec", g.path);
                 any_exec = true;
+            }
+            // A CHILD WITH FEWER RIGHTS THAN ITS PARENT. Most specific wins in
+            // the policy, but an SBPL allow only adds: the read-only grant on
+            // <ws>/.git/hooks emitted "allow file-read*" under the workspace's
+            // "allow file-write*", and the write still matched the parent. A
+            // shell `echo > .git/hooks/post-commit` landed on the host, and git
+            // runs that hook outside the box (reported from a macOS audit).
+            // Deny what the nearest ancestor grant gave and this one does not;
+            // emitted after both, so it is the last match.
+            {
+                const FsGrant* parent = nullptr;
+                for (std::size_t pi = gi; pi-- > 0;) {
+                    const std::string& pp = gs[pi].path;
+                    const bool ancestor = pp == "/"
+                        || (g.path.size() > pp.size() && g.path.starts_with(pp)
+                            && g.path[pp.size()] == '/');
+                    if (ancestor) { parent = &gs[pi]; break; }
+                }
+                if (parent) {
+                    const FileOps up = to_file_ops(parent->rights);
+                    if (up.write && !ops.write)
+                        emit_rule(out.profile, "deny", "file-write*", g.path);
+                    if (up.read && !ops.read)
+                        emit_rule(out.profile, "deny", "file-read*", g.path);
+                    if (up.exec && !ops.exec)
+                        emit_rule(out.profile, "deny", "process-exec", g.path);
+                }
             }
         }
 

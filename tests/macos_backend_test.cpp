@@ -147,6 +147,32 @@ int main() {
         if (c) CHECK(!contains(c->profile, "a\nb"));
     }
 
+    // -- a read-only child of a writable tree DENIES the write --------------
+    // SBPL allows add up: "allow file-read*" on /ws/.git/hooks under "allow
+    // file-write*" on /ws left the hooks writable, and git runs a hook outside
+    // the box. most specific wins in the policy, so the profile must say so.
+    {
+        auto pol = Policy<Draft>{}
+                       .bind("/ws", "/ws")
+                       .ro_bind("/ws/.git/hooks", "/ws/.git/hooks")
+                       .seal();
+        auto c = macos::compile(pol, mac);
+        CHECK(c.has_value());
+        if (c) {
+            const auto allow_ws = c->profile.find("(allow file-write* (subpath \"/ws\"))");
+            const auto deny_hooks =
+                c->profile.find("(deny file-write* (subpath \"/ws/.git/hooks\"))");
+            CHECK(allow_ws != std::string::npos);
+            CHECK(deny_hooks != std::string::npos);
+            CHECK(deny_hooks > allow_ws);   // last match wins
+            // still readable and runnable
+            CHECK(contains(c->profile, "(allow file-read* (subpath \"/ws/.git/hooks\"))"));
+            CHECK(!contains(c->profile, "(deny file-read* (subpath \"/ws/.git/hooks\"))"));
+            // a sibling keeps the parent's write
+            CHECK(!contains(c->profile, "(deny file-write* (subpath \"/ws\"))"));
+        }
+    }
+
     // -- the coarse file-write* fold must be CONSERVATIVE -------------------
     // seatbelt's file-write* covers create, unlink, rename and truncate as one
     // operation. a policy that asked only for "create files here" must NOT get
