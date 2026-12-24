@@ -383,12 +383,18 @@ Result<Spawned> spawn_in(const Plan& plan, const Command& cmd, const cgroup::Gro
         // a harness reading `xibe run` -- then never sees EOF while any box
         // lives, though the caller itself exited long ago. they never print,
         // so point all three at /dev/null.
-        auto drop_stdio = [] {
-            const int nul = ::open("/dev/null", O_RDWR | O_CLOEXEC);
-            if (nul < 0) return;
+        //
+        // opened HERE, before the forks. the waiters share the guest's mount
+        // namespace, and its pivot_root moves THEIR root too: an open after
+        // the fork raced the guest's mount phase, and lost on a busy host,
+        // where the new root has no /dev/null and the caller's stdout stayed
+        // held for the box's whole life. CLOEXEC, so the guest never sees it.
+        const int nul_fd = ::open("/dev/null", O_RDWR | O_CLOEXEC);
+        // call it BEFORE close_inherited(), which sweeps nul_fd.
+        auto drop_stdio = [nul_fd] {
+            if (nul_fd < 0) return;
             for (int fd = 0; fd < 3; ++fd)
-                if (fd != nul) ::dup2(nul, fd);
-            if (nul > 2) ::close(nul);
+                if (fd != nul_fd) ::dup2(nul_fd, fd);
         };
 
         // PROXY LISTENER HANDOFF, before the fork into the pid namespace.
@@ -474,8 +480,8 @@ Result<Spawned> spawn_in(const Plan& plan, const Command& cmd, const cgroup::Gro
                 // the outer child is outside the new pid namespace (unshare only
                 // moves our CHILDREN in), so it just mirrors the exit status.
                 ::close(report[1]);
-                close_inherited(-1);   // it needs nothing: pid 1 holds the listener
                 drop_stdio();
+                close_inherited(-1);   // it needs nothing: pid 1 holds the listener
                 int wst = 0;
                 while (::waitpid(inner, &wst, 0) < 0 && errno == EINTR) {
                 }
@@ -508,8 +514,8 @@ Result<Spawned> spawn_in(const Plan& plan, const Command& cmd, const cgroup::Gro
                 }
                 if (guest > 0) {
                     ::close(report[1]);
-                    close_inherited(shepherd_keep_fd);
                     drop_stdio();
+                    close_inherited(shepherd_keep_fd);
                     // blank the argv we inherited, so /proc/1/cmdline inside the
                     // sandbox reads empty instead of the supervisor's command
                     // line. plain stores, no libc: we are post-fork.
