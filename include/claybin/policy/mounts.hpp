@@ -523,18 +523,43 @@ class MountPlan {
     // every grant is keyed on a mount's dest, so a path with no covering mount
     // gets nothing -- which is the property tests/mount_algebra_test.cpp
     // checks against random plans.
-    FsAuthority implied_authority() const {
+    //
+    // WHICH WORLD the grants describe decides two of them.
+    //
+    //   tree  the mounts were really made. a tmpfs is the guest's own and
+    //         starts empty; /dev is the allowlist with a private devpts, so
+    //         a pty the guest allocates there needs its ioctls.
+    //   host  no mount namespace: every dest is the HOST's path of that name.
+    //         "/tmp" is everyone's /tmp and "/dev" is every device the user
+    //         may open -- other terminals' ptys, the camera, a security key.
+    //         the stand-in must not hand those over: /tmp keeps files and
+    //         loses sockets (FileRights::shared_scratch), and /dev shrinks to
+    //         the nodes the tree would have held.
+    //
+    // measured before this existed, on a host without user namespaces: a
+    // boxed command wrote to another terminal's /dev/pts/N, and ran
+    // `tmux -S /tmp/tmux-<uid>/default run-shell ...` -- a command outside
+    // every wall here.
+    enum class View : std::uint8_t { tree, host };
+    FsAuthority implied_authority(View view = View::tree) const {
         // grants join, so their order doesn't matter and they go in as one
         // batch (an insert each was quadratic for a big plan). a mask REPLACES
         // whatever was granted at its path, so the masks are applied after,
         // each only if no later mount grants that exact path again --
         // the same result the in-order loop gave.
         std::vector<FsGrant> grants;
+        std::vector<std::size_t> from;   // the mount each grant came from
         grants.reserve(mounts_.size());
+        from.reserve(mounts_.size());
         std::vector<std::size_t> masks;
-        auto grant = [&](const std::string& p, FileRights r) { grants.push_back({p, r}); };
+        std::size_t at = 0;
+        auto grant = [&](const std::string& p, FileRights r) {
+            grants.push_back({p, r});
+            from.push_back(at);
+        };
         for (std::size_t i = 0; i < mounts_.size(); ++i) {
             const auto& m = mounts_[i];
+            at = i;
             switch (m.kind) {
                 case MountKind::bind_ro:
                     grant(m.dest, FileRights::exec());  // read + execute
@@ -544,12 +569,37 @@ class MountPlan {
                     grant(m.dest, FileRights::all());
                     break;
                 case MountKind::tmpfs:
-                    grant(m.dest, FileRights::write());
+                    grant(m.dest, view == View::tree ? FileRights::scratch()
+                                                     : FileRights::shared_scratch());
                     break;
                 case MountKind::proc:
-                case MountKind::devtmpfs:
                 case MountKind::mqueue:
                     grant(m.dest, FileRights::write());
+                    break;
+                case MountKind::devtmpfs:
+                    if (view == View::tree) {
+                        // every node here is one the plan put there, and the
+                        // devpts is a private instance: TIOCGPTN and friends
+                        // are device ioctls, and without them the pty the
+                        // tree went to the trouble of mounting cannot be
+                        // opened at all.
+                        grant(m.dest, FileRights{FileRights::scratch().bits()
+                                                 | FileRights::kIoctlDev});
+                        break;
+                    }
+                    // the same nodes, by name, on the host's /dev. listing
+                    // stays (names only); /dev/shm is shared scratch, as
+                    // /tmp is -- POSIX semaphores live there. no /dev/pts:
+                    // those are the user's terminals. each node repeats the
+                    // directory's own right, so nothing here reads as a
+                    // narrowing the report would have to call unenforced.
+                    grant(m.dest, FileRights{FileRights::kReadDir});
+                    for (const char* node : {"null", "zero", "full", "random", "urandom",
+                                             "tty"})
+                        grant(m.dest + "/" + node,
+                              FileRights{FileRights::kReadDir | FileRights::kReadFile |
+                                         FileRights::kWriteFile});
+                    grant(m.dest + "/shm", FileRights::shared_scratch());
                     break;
                 case MountKind::symlink:
                     // a symlink IS content from the guest's point of view: it has
@@ -602,12 +652,11 @@ class MountPlan {
             std::unordered_map<std::string, std::size_t> last_mask;
             for (auto i : masks) last_mask[path::normalize(mounts_[i].dest)] = i;
             std::vector<FsGrant> early, late;
-            std::size_t gi = 0;
-            for (std::size_t i = 0; i < mounts_.size(); ++i) {
-                if (mounts_[i].kind == MountKind::mask) continue;
-                auto& g = grants[gi++];
+            for (std::size_t gi = 0; gi < grants.size(); ++gi) {
+                auto& g = grants[gi];
                 auto it = last_mask.find(path::normalize(g.path));
-                (it != last_mask.end() && i > it->second ? late : early).push_back(std::move(g));
+                (it != last_mask.end() && from[gi] > it->second ? late : early)
+                    .push_back(std::move(g));
             }
             fs.grant_all(std::move(early));
             for (auto& [p, _] : last_mask) fs.deny(p);

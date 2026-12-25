@@ -303,9 +303,8 @@ int main() {
                     case MountKind::bind_ro: fs.grant(m.dest, FileRights::exec()); break;
                     case MountKind::bind:
                     case MountKind::bind_dev: fs.grant(m.dest, FileRights::all()); break;
-                    case MountKind::tmpfs:
+                    case MountKind::tmpfs: fs.grant(m.dest, FileRights::scratch()); break;
                     case MountKind::proc:
-                    case MountKind::devtmpfs:
                     case MountKind::mqueue: fs.grant(m.dest, FileRights::write()); break;
                     case MountKind::symlink:
                     case MountKind::dir: fs.grant(m.dest, FileRights::read()); break;

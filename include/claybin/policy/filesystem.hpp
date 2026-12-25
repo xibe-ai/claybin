@@ -52,15 +52,39 @@ class FileRights : public Flags<FileRightsTag, std::uint32_t> {
     static constexpr std::uint32_t kRename = 1u << 10;
     static constexpr std::uint32_t kTruncate = 1u << 11;
     static constexpr std::uint32_t kIoctlDev = 1u << 12;
+    // connect() to a pathname unix socket found here (landlock abi 9).
+    //
+    // part of read(), because on a path the guest was really given the two are
+    // one authority: it can already see the socket. its own bit because one
+    // grant is not like that: a shared directory standing in for a private
+    // tmpfs (the host's /tmp, without a mount namespace). there "may keep
+    // files here" must not become "may talk to every daemon that keeps its
+    // socket here" -- tmux, X11, a forwarded ssh agent.
+    static constexpr std::uint32_t kConnectUnix = 1u << 13;
 
-    static constexpr FileRights read() { return FileRights{kReadFile | kReadDir}; }
-    static constexpr FileRights exec() { return FileRights{kExecute | kReadFile | kReadDir}; }
+    static constexpr FileRights read() {
+        return FileRights{kReadFile | kReadDir | kConnectUnix};
+    }
+    static constexpr FileRights exec() { return FileRights{read().bits() | kExecute}; }
     static constexpr FileRights write() {
-        return FileRights{kReadFile | kReadDir | kWriteFile | kCreateFile | kCreateDir |
+        return FileRights{read().bits() | kWriteFile | kCreateFile | kCreateDir |
                           kRemoveFile | kRemoveDir | kRename | kTruncate};
     }
     static constexpr FileRights all() {
         return FileRights{write().bits() | kExecute | kMakeSym | kMakeSpecial | kIoctlDev};
+    }
+    // a directory the guest fills and empties: write(), plus the entries a
+    // temp dir really holds. `python -m venv /tmp/v` makes symlinks, a
+    // script makes a fifo, and Python 3.14's default multiprocessing start
+    // method binds a unix socket there -- all three were EACCES while a
+    // tmpfs meant write() alone. no execute: that is the mount's to say.
+    static constexpr FileRights scratch() {
+        return FileRights{write().bits() | kMakeSym | kMakeSpecial};
+    }
+    // scratch(), for a directory the guest SHARES with the host: no talking
+    // to the sockets already there. see kConnectUnix.
+    static constexpr FileRights shared_scratch() {
+        return FileRights{scratch().bits() & ~kConnectUnix};
     }
 
     static constexpr FileRights nothing() { return FileRights{Base::nothing()}; }

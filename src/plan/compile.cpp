@@ -137,14 +137,11 @@ std::uint64_t to_landlock(FileRights r, std::uint32_t abi) {
     if (abi >= 2 && r.any(FileRights{FileRights::kRename})) out |= kLlRefer;
     if (abi >= 3 && r.any(FileRights{FileRights::kTruncate})) out |= kLlTruncate;
     if (abi >= 5 && r.any(FileRights{FileRights::kIoctlDev})) out |= kLlIoctlDev;
-    // connecting to a PATHNAME unix socket, granted wherever read is.
-    //
-    // "may read this path" and "may talk to a socket at this path" are the
-    // same authority in practice: the socket is a filesystem object, and a
-    // guest that can open files in a directory can already see what is there.
-    // Granting it with read keeps the vocabulary at one concept instead of
-    // adding a FileRights bit every caller would have to remember.
-    if (abi >= 9 && r.any(FileRights{FileRights::kReadFile}))
+    // connecting to a PATHNAME unix socket. read() carries the bit, so a
+    // caller who grants read grants this without having to remember it; the
+    // one grant that leaves it out is a shared directory standing in for a
+    // private tmpfs (FileRights::shared_scratch).
+    if (abi >= 9 && r.any(FileRights{FileRights::kConnectUnix}))
         out |= kLlResolveUnix;
     return out;
 }
@@ -386,6 +383,34 @@ Result<Compiled> compile(const Policy<Sealed>& policy, const HostCapabilities& h
     // how faithfully its OTHER interpretation -- pure access control -- can
     // stand in, and refuse when the answer is "it cannot".
     const bool building_tree = !d.mounts.empty() && host.mount_namespaces;
+
+    // two doors to the host's daemons that an older kernel leaves open, and
+    // that only the syscall filter can close there.
+    //
+    //   pathname unix sockets. landlock mediates connect() to one from abi 9
+    //   (RESOLVE_UNIX). below that a landlocked process connects to ANY
+    //   socket file its uid may open, whatever its filesystem grants say --
+    //   and without a mount tree every one of the host's is nameable.
+    //   measured: a ruleset that refuses ~/.ssh/id_ed25519 still reaches
+    //   /run/user/<uid>/bus, and the systemd user manager behind it starts
+    //   any command, outside every wall here. that host is not exotic:
+    //   Ubuntu 24.04 ships abi 4 and denies unprivileged user namespaces.
+    //
+    //   abstract unix sockets. they live in the network namespace, so a guest
+    //   that shares the host's reaches them until scoping (abi 6) says no.
+    //
+    // seccomp cannot tell an AF_UNIX connect from a TCP one (the family is
+    // behind a pointer), but it can refuse to CREATE the socket. socketpair
+    // stays: both ends are the guest's own. a policy that asked for unix
+    // sockets keeps them.
+    const bool unix_pathname_open = !building_tree && host.landlock_abi < 9;
+    const bool unix_abstract_open = !private_netns && host.landlock_abi < 6;
+    const bool refuse_unix = host.seccomp && !d.net.blanket().any(kNetUnixSocket)
+        && (unix_pathname_open || unix_abstract_open);
+    // UDP, where landlock is the only network wall and predates datagrams
+    // (abi 10). the guest's one route is TCP to the proxy, so a datagram
+    // socket has no use that is not a way around it.
+    const bool refuse_dgram = host.seccomp && no_netns_net_wall && host.landlock_abi < 10;
 
     if (!d.mounts.empty() && !host.mount_namespaces) {
         std::vector<FidelityNote> notes;
@@ -1109,7 +1134,8 @@ Result<Compiled> compile(const Policy<Sealed>& policy, const HostCapabilities& h
             // the mount plan's other interpretation. on linux this is a second
             // independent wall over the real tree; on a mountless host it is
             // the only wall. same fold either way.
-            FsAuthority implied = d.mounts.implied_authority();
+            FsAuthority implied = d.mounts.implied_authority(
+                building_tree ? MountPlan::View::tree : MountPlan::View::host);
             if (building_tree) {
                 // the new root itself needs to be listable, or readdir("/")
                 // fails and anything that walks the tree looks broken for no
@@ -1291,7 +1317,11 @@ Result<Compiled> compile(const Policy<Sealed>& policy, const HostCapabilities& h
             // give the file more access at the destination than it had; with
             // abi 1 it refuses every reparent. a same-directory rename keeps
             // the inode, and rules attach to inodes, so the new name is just as
-            // unreadable.
+            // unreadable -- UNDER THIS RULESET. the next compile sees a name
+            // no mask covers and grants it, so a caller that compiles per
+            // spawn must carry a masked file's identity across them and mask
+            // its new name (a hard link is the same hole). xibe does, by
+            // device and inode.
             //
             // this is a real limit of landlock (no negative rules, rights
             // inherit to new entries), not a shortcut. measured cost: in ONE
@@ -1390,24 +1420,31 @@ Result<Compiled> compile(const Policy<Sealed>& policy, const HostCapabilities& h
             // exactly one route out: TCP to the supervisor's proxy port. no
             // UDP grant at all (handled on abi 10+, so every datagram is
             // refused -- DNS included, which is right: the proxy resolves
-            // names for the guest). on abi 4-9 UDP is not mediated, which the
-            // report says by staying `partial`.
+            // names for the guest). on abi 4-9 landlock does not see UDP, so
+            // the seccomp phase refuses datagram sockets instead; with
+            // neither, the report stays `partial`.
             b.op(OpCode::landlock_net_rule,
                  LandlockNetRuleOp{kLlConnectTcp, d.host_proxy_port, {}});
-            const bool udp_covered = (handled_net & kLlConnectSendUdp) != 0;
+            const bool udp_landlock = (handled_net & kLlConnectSendUdp) != 0;
             report.record(CapId::net_isolation,
-                          udp_covered ? Enforcement::strong : Enforcement::partial,
-                          udp_covered ? "landlock net: proxy port only (tcp+udp)"
-                                      : "landlock net: proxy port only (tcp; udp unmediated)");
+                          udp_landlock || refuse_dgram ? Enforcement::strong
+                                                       : Enforcement::partial,
+                          udp_landlock ? "landlock net: proxy port only (tcp+udp)"
+                          : refuse_dgram ? "landlock net: proxy port only (tcp) "
+                                           "+ seccomp: no datagram sockets"
+                                         : "landlock net: proxy port only (tcp; udp unmediated)");
             net_fully_enforced = false;   // reported here, not as per-port rules
         } else if (landlock_net_deny) {
             // handled, no grants: every TCP connect/bind (and UDP on abi 10+)
             // is refused by the kernel.
-            const bool udp_covered = (handled_net & kLlConnectSendUdp) != 0;
+            const bool udp_landlock = (handled_net & kLlConnectSendUdp) != 0;
             report.record(CapId::net_isolation,
-                          udp_covered ? Enforcement::strong : Enforcement::partial,
-                          udp_covered ? "landlock net: no tcp/udp (no netns)"
-                                      : "landlock net: no tcp (no netns; udp unmediated)");
+                          udp_landlock || refuse_dgram ? Enforcement::strong
+                                                       : Enforcement::partial,
+                          udp_landlock ? "landlock net: no tcp/udp (no netns)"
+                          : refuse_dgram ? "landlock net: no tcp (no netns) "
+                                           "+ seccomp: no datagram sockets"
+                                         : "landlock net: no tcp (no netns; udp unmediated)");
         } else if (want_net_rules) {
             // UDP needs one extra grant that TCP does not, and the kernel
             // documents it: sending a datagram AUTO-BINDS the socket to an
@@ -1556,6 +1593,23 @@ Result<Compiled> compile(const Policy<Sealed>& policy, const HostCapabilities& h
             sys.deny_arg32(kSocketNr, 2, 58 /* IPPROTO_ICMPV6 */, SysAction::errno_, 13);
 #endif
         }
+        // the two doors named where refuse_unix and refuse_dgram are decided.
+        // the type register carries SOCK_CLOEXEC/SOCK_NONBLOCK above the low
+        // nibble, so the datagram rule compares that field, not the register.
+        if (refuse_unix || refuse_dgram) {
+#if defined(__x86_64__)
+            constexpr SysNr kSocketNr = 41;
+#elif defined(__aarch64__)
+            constexpr SysNr kSocketNr = 198;
+#endif
+#if defined(__x86_64__) || defined(__aarch64__)
+            if (refuse_unix)
+                sys.deny_arg32(kSocketNr, 0, 1 /* AF_UNIX */, SysAction::errno_, 13);
+            if (refuse_dgram)
+                sys.deny_arg_masked(kSocketNr, 1, 0xf, 2 /* SOCK_DGRAM */, SysAction::errno_,
+                                    13, ArgWidth::bits32);
+#endif
+        }
         if (sys.default_action() == SysAction::kill_process && sys.rules().empty()) {
             // a policy that never named a syscall would kill the child before it
             // could exec. that is a policy bug, not something to paper over.
@@ -1612,6 +1666,11 @@ Result<Compiled> compile(const Policy<Sealed>& policy, const HostCapabilities& h
             compat_sys->deny_arg32(359 /* socket */, 2, 58 /* IPPROTO_ICMPV6 */,
                                    SysAction::errno_, 13);
         }
+        if (refuse_unix && compat_sys)
+            compat_sys->deny_arg32(359 /* socket */, 0, 1 /* AF_UNIX */, SysAction::errno_, 13);
+        if (refuse_dgram && compat_sys)
+            compat_sys->deny_arg_masked(359 /* socket */, 1, 0xf, 2 /* SOCK_DGRAM */,
+                                        SysAction::errno_, 13, ArgWidth::bits32);
 #endif
         auto prog = bpf::compile(sys, compat_sys);
         if (!prog) return std::unexpected(prog.error());
@@ -1671,11 +1730,22 @@ Result<Compiled> compile(const Policy<Sealed>& policy, const HostCapabilities& h
                            : "process-backend, no kvm");
 
     // devices: with a tree we mount an explicit allowlist, so /dev/mem and
-    // friends are ABSENT rather than denied. without one, the best we can do is
-    // whatever landlock covers, which does not mediate device nodes usefully.
-    if (!building_tree)
-        report.record(CapId::device_isolation, Enforcement::none,
-                      "needs a mount namespace for a /dev allowlist");
+    // friends are ABSENT rather than denied. without one, a /dev the policy
+    // asked for becomes landlock grants on those same nodes BY NAME (see
+    // MountPlan::View::host): the user's other terminals, the camera and the
+    // rest are denied, but still listed, and a pty cannot be had at all.
+    // `partial` says both halves.
+    if (!building_tree) {
+        bool dev_by_name = false;
+        for (const auto& m : d.mounts.mounts())
+            if (m.kind == MountKind::devtmpfs) dev_by_name = true;
+        if (dev_by_name && host.landlock_abi > 0)
+            report.record(CapId::device_isolation, Enforcement::partial,
+                          "landlock: dev nodes by name (no private devpts)");
+        else
+            report.record(CapId::device_isolation, Enforcement::none,
+                          "needs a mount namespace for a /dev allowlist");
+    }
 
     auto plan = std::move(b).build();
     if (!plan) return std::unexpected(plan.error());

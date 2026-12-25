@@ -11,8 +11,11 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <sched.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -100,6 +103,44 @@ int probe(const char* what) {
     if (std::strcmp(what, "dev_mem") == 0) {
         // /dev/mem must be absent from the allow-listed /dev
         return ::access("/dev/mem", F_OK) == 0 ? 0 : 1;
+    }
+    if (std::strcmp(what, "tmp_entries") == 0) {
+        // what a temp dir really holds besides files. each was EACCES while a
+        // tmpfs granted write() alone: `python -m venv /tmp/v` (a symlink),
+        // a script's mkfifo, and a named unix socket -- which is what Python
+        // 3.14's default multiprocessing start method binds, so every
+        // ProcessPoolExecutor in a boxed test run failed.
+        if (::symlink("/usr", "/tmp/clay_link") != 0) return 1;
+        if (::mkfifo("/tmp/clay_fifo", 0600) != 0) return 2;
+        sockaddr_un a{};
+        a.sun_family = AF_UNIX;
+        std::snprintf(a.sun_path, sizeof a.sun_path, "/tmp/clay_sock");
+        const int s = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        if (s < 0) return 3;
+        if (::bind(s, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) return 4;
+        if (::listen(s, 1) != 0) return 5;
+        const int c = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        if (c < 0 || ::connect(c, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) return 6;
+        return 0;
+    }
+    if (std::strcmp(what, "pty") == 0) {
+        // the plan mounts a private devpts so the guest can have a terminal
+        // of its own. openpty() is these calls; TIOCGPTN was EPERM (not on
+        // the ioctl allow-list) and, with the filter off, EACCES (no device
+        // ioctl right on /dev), so `script`, expect and tmux could not start.
+        const int m = ::posix_openpt(O_RDWR | O_NOCTTY);
+        if (m < 0) return 1;
+        if (::grantpt(m) != 0) return 2;
+        if (::unlockpt(m) != 0) return 3;
+        const char* name = ::ptsname(m);
+        if (!name) return 4;
+        const int s = ::open(name, O_RDWR | O_NOCTTY);
+        if (s < 0) return 5;
+        if (!::isatty(s)) return 6;
+        // and still not a way to type into anything
+        char ch = 'x';
+        if (::ioctl(s, TIOCSTI, &ch) == 0) return 7;
+        return 0;
     }
     if (std::strcmp(what, "proc_host_pids") == 0) {
         // in a pid namespace with a fresh procfs, pid 2 of the host is invisible
@@ -223,6 +264,29 @@ int main(int argc, char** argv) {
     expect("dev_null_create", 0, "`cmd > /dev/null` must work");
     // the tmpfs size is a real limit, not a decoration
     expect("tmpfs_size", 0, "a 64 MB tmpfs must ENOSPC before 96 MB");
+    expect("pty", 0, "openpty() on the private devpts, and no TIOCSTI on it");
+    {
+        // the socket calls are compiler_with_network()'s; the walls asked
+        // about here are the tmpfs's.
+        auto r = run(Policy<Draft>{}
+                         .ro_bind("/usr", "/usr")
+                         .ro_bind(dir, "/app")
+                         .bind_try("/lib", "/lib")
+                         .bind_try("/lib64", "/lib64")
+                         .bind_try("/bin", "/bin")
+                         .proc_fs("/proc")
+                         .dev_fs("/dev")
+                         .tmpfs("/tmp", 64_MB)
+                         .workdir("/")
+                         .syscall_profile(profiles::compiler_with_network())
+                         .seal(),
+                     "tmp_entries", inner);
+        CHECK(r.started);
+        if (r.code != 0)
+            std::fprintf(stderr, "  [tmp_entries] got %d want 0 (a symlink, a fifo and a "
+                                 "unix socket in /tmp)\n", r.code);
+        CHECK(r.code == 0);
+    }
 
     // and the host tree is ABSENT, not merely denied. this is the property
     // landlock alone cannot give you: there is no path to the host's /home.

@@ -61,7 +61,13 @@ property is *remapping*:
 - `--ro-bind /usr /usr` says "this path keeps its name". access control can say
   exactly that. `Fidelity::exact`.
 - `--tmpfs /tmp` becomes "you may write here", losing *starts empty* and
-  *size-capped*. sound but weaker: `Fidelity::approximate`.
+  *size-capped*. sound but weaker: `Fidelity::approximate`. what it must not
+  become is "you may talk to whatever already lives here": the host's /tmp
+  holds other programs' sockets (tmux, X11, a forwarded ssh agent), so the
+  stand-in keeps files, fifos and links and drops the right to connect
+  (`FileRights::shared_scratch`). `--dev /dev` likewise becomes the same
+  handful of nodes by name, never the host's /dev, where every terminal the
+  user has open is a writable file.
 - `--ro-bind /opt/app /app` says "this path gets a NEW name". no access-control
   system can rename a path. `Fidelity::impossible`.
 

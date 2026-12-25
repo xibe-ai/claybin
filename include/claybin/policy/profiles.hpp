@@ -447,9 +447,8 @@ inline SyscallPolicy base() {
     // TYPE INTO THAT SHELL and have it run outside the sandbox. modern kernels
     // gate it behind dev.tty.legacy_tiocsti, but a sandbox that relies on a host
     // sysctl is not a sandbox. TIOCLINUX does the same thing via its subcommand
-    // TIOCL_SETSEL, TIOCCONS redirects console output, and TIOCSCTTY steals a
-    // controlling terminal -- none of which are on this list, so none need
-    // naming.
+    // TIOCL_SETSEL and TIOCCONS redirects console output -- none of which are
+    // on this list, so none need naming.
     //
     // these are 32-BIT comparisons. ioctl's cmd is `unsigned int` and the kernel
     // truncates the register before using it, so a rule that also requires the
@@ -481,6 +480,34 @@ inline SyscallPolicy base() {
         0x5450,  // FIONCLEX
         0x5451,  // FIOCLEX
         0x5411,  // TIOCOUTQ
+        // the same attributes by their newer numbers. glibc 2.42 made
+        // tcgetattr() TCGETS2, so without these isatty() is EPERM on every
+        // descriptor, a real terminal included.
+        0x802C542A,  // TCGETS2
+        0x402C542B,  // TCSETS2
+        0x402C542C,  // TCSETSW2
+        0x402C542D,  // TCSETSF2
+        // a pty of the guest's own. the mount plan gives it a private devpts
+        // for exactly this, and openpty() is these four: without them
+        // `script`, expect, tmux and every pexpect test die at the first
+        // call (measured: TIOCGPTN was EPERM, so no pty could be opened).
+        // they act on a master the guest opened in ITS devpts.
+        0x80045430,  // TIOCGPTN
+        0x40045431,  // TIOCSPTLCK
+        0x80045439,  // TIOCGPTLCK
+        0x5441,      // TIOCGPTPEER
+        0x5420,      // TIOCPKT
+        0x80045438,  // TIOCGPKT
+        0x40045436,  // TIOCSIG
+        // taking and leaving a controlling terminal, which login_tty() and
+        // so forkpty() need. it cannot take one from another session: that
+        // needs CAP_SYS_ADMIN in the initial namespace, and the guest's own
+        // stdio are pipes. TIOCSTI stays off the list, so having a
+        // controlling terminal still types into nothing.
+        0x540E,  // TIOCSCTTY
+        0x5422,  // TIOCNOTTY
+        0x540C,  // TIOCEXCL
+        0x540D,  // TIOCNXCL
     };
     p.allow_arg32_only(16 /* ioctl */, 1 /* request */,
                        std::span<const std::uint32_t>{kIoctlAllowed}, SysAction::errno_,
@@ -866,6 +893,11 @@ inline SyscallPolicy base() {
         0x5450,  // FIONCLEX
         0x5451,  // FIOCLEX
         0x5411,  // TIOCOUTQ
+        // TCGETS2.., and a pty of the guest's own: see the x86_64 block.
+        0x802C542A, 0x402C542B, 0x402C542C, 0x402C542D,
+        0x80045430, 0x40045431, 0x80045439, 0x5441,
+        0x5420, 0x80045438, 0x40045436,
+        0x540E, 0x5422, 0x540C, 0x540D,
     };
     p.allow_arg32_only(29 /* ioctl */, 1 /* request */,
                        std::span<const std::uint32_t>{kIoctlAllowed}, SysAction::errno_, 1);

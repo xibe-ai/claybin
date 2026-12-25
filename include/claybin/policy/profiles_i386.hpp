@@ -210,6 +210,11 @@ inline SyscallPolicy base() {
         0x5413, 0x5414,                           // TIOCGWINSZ, TIOCSWINSZ
         0x540F, 0x5410, 0x5429,                   // TIOCGPGRP, TIOCSPGRP, TIOCGSID
         0x541B, 0x5421, 0x5450, 0x5451, 0x5411,   // FIONREAD .. TIOCOUTQ
+        // a pty of the guest's own, as profiles::base() (see there)
+        0x802C542A, 0x402C542B, 0x402C542C, 0x402C542D,   // TCGETS2 .. TCSETSF2
+        0x80045430, 0x40045431, 0x80045439, 0x5441,       // TIOCGPTN, SPTLCK, GPTLCK, GPTPEER
+        0x5420, 0x80045438, 0x40045436,                   // TIOCPKT, TIOCGPKT, TIOCSIG
+        0x540E, 0x5422, 0x540C, 0x540D,                   // TIOCSCTTY, NOTTY, EXCL, NXCL
     };
     p.allow(54 /* ioctl */);
     p.allow_arg32_only(54 /* ioctl */, 1, std::span<const std::uint32_t>{kIoctlAllowed},
@@ -372,12 +377,17 @@ inline SyscallPolicy compiler_with_network() {
 
 // socket()/socketpair() only for the families real tools use, as the host's
 // native rule. xibe applies this; a bare policy leaves it to the caller.
-inline SyscallPolicy& add_socket_families(SyscallPolicy& p) {
+// `netlink` adds AF_NETLINK, for a guest with a network namespace of its own
+// (getifaddrs() is netlink).
+inline SyscallPolicy& add_socket_families(SyscallPolicy& p, bool netlink = false) {
     static constexpr std::uint32_t kFamilies[] = {1 /* AF_UNIX */, 2 /* AF_INET */,
-                                                  10 /* AF_INET6 */};
-    for (SysNr nr : {359u /* socket */, 360u /* socketpair */})
-        p.allow_arg32_only(nr, 0 /* family */, std::span<const std::uint32_t>{kFamilies},
-                           SysAction::errno_, 97 /* EAFNOSUPPORT */);
+                                                  10 /* AF_INET6 */, 16 /* AF_NETLINK */};
+    const std::span<const std::uint32_t> socket_families{kFamilies, netlink ? 4u : 3u};
+    p.allow_arg32_only(359u /* socket */, 0 /* family */, socket_families,
+                       SysAction::errno_, 97 /* EAFNOSUPPORT */);
+    p.allow_arg32_only(360u /* socketpair */, 0 /* family */,
+                       std::span<const std::uint32_t>{kFamilies, 3u},
+                       SysAction::errno_, 97 /* EAFNOSUPPORT */);
     return p;
 }
 

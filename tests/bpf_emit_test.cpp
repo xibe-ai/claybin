@@ -625,11 +625,21 @@ int main() {
 
             // the keystroke-injection family, plain and dressed in high garbage.
             for (std::uint32_t v : {0x5412u /* TIOCSTI */, 0x541Cu /* TIOCLINUX */,
-                                    0x541Du /* TIOCCONS */, 0x540Eu /* TIOCSCTTY */}) {
+                                    0x541Du /* TIOCCONS */, 0x5423u /* TIOCSETD */}) {
                 std::uint64_t a[6] = {1, v, 0, 0, 0, 0};
                 CHECK_EQ(evaluate_with_args(*prog, 16, kAuditArchX86_64, a), kRetErrno | 1);
                 std::uint64_t d[6] = {1, 0xdeadbeef00000000ull | v, 0, 0, 0, 0};
                 CHECK_EQ(evaluate_with_args(*prog, 16, kAuditArchX86_64, d), kRetErrno | 1);
+            }
+
+            // a pty of the guest's own: openpty() and login_tty(). these were
+            // EPERM, so the private devpts the plan mounts could not be used.
+            // glibc 2.42's tcgetattr is TCGETS2.
+            for (std::uint32_t v : {0x80045430u /* TIOCGPTN */, 0x40045431u /* TIOCSPTLCK */,
+                                    0x5441u /* TIOCGPTPEER */, 0x540Eu /* TIOCSCTTY */,
+                                    0x802C542Au /* TCGETS2 */}) {
+                std::uint64_t a[6] = {3, v, 0, 0, 0, 0};
+                CHECK_EQ(evaluate_with_args(*prog, 16, kAuditArchX86_64, a), kRetAllow);
             }
         }
     }
