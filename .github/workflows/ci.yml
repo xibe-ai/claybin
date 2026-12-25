@@ -105,6 +105,21 @@ jobs:
           fi
           echo "sandbox tests ran for real"
 
+  # the windows backend, on windows. it was compiled by embedders' CI and run
+  # by nobody: the spawn never attached its attribute list, so no child was
+  # ever in an AppContainer, and nothing failed.
+  windows:
+    name: windows live
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: configure
+        run: cmake -B build
+      - name: build
+        run: cmake --build build --config Debug --target windows_live_check windows_backend_test
+      - name: test
+        run: ctest --test-dir build -C Debug --output-on-failure -R "windows_"
+
   sanitizers:
     name: asan+ubsan
     runs-on: ubuntu-latest

@@ -1151,6 +1151,14 @@ Result<Spawned> spawn(Compiled c, const SpawnRequest& req) {
     si.StartupInfo.hStdInput  = child_std[0];
     si.StartupInfo.hStdOutput = child_std[1];
     si.StartupInfo.hStdError  = child_std[2];
+    // the attribute list built in step 5. WITHOUT THIS LINE none of it
+    // applies: EXTENDED_STARTUPINFO_PRESENT with a null list is accepted and
+    // means "no attributes", so the child started with no AppContainer, no
+    // mitigation policy, no child-process policy and no handle list, while
+    // the report said filesystem and network were strong. it was missing
+    // from the first version of this function; found by reading, and now
+    // asserted by windows_live_check (the child must carry a package SID).
+    si.lpAttributeList = attr_list;
 
     DWORD flags = CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT |
                   CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW;
