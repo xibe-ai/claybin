@@ -213,10 +213,10 @@ int main(int argc, char** argv) {
         CHECK(c.has_value());
         if (c) {
             const std::string m = c->guarantees.mechanism(CapId::net_isolation);
-            CHECK(m.find("proxy port only") != std::string::npos);
-            // landlock sees UDP from abi 10; below it seccomp refuses the
-            // datagram socket, so the wall is whole either way.
-            CHECK(c->guarantees.strength(CapId::net_isolation) == Enforcement::strong);
+            CHECK(m.find("one port, any address") != std::string::npos);
+            // never `strong`: a landlock net rule names a port, not a host,
+            // so the guest reaches that port number anywhere.
+            CHECK(c->guarantees.strength(CapId::net_isolation) == Enforcement::partial);
         }
         auto o = offline(no_netns(real));
         CHECK(o.has_value());
@@ -258,7 +258,8 @@ int main(int argc, char** argv) {
             auto c = with_proxy ? proxied(old) : offline(old);
             CHECK(c.has_value());
             if (!c || !listening) continue;
-            CHECK(c->guarantees.strength(CapId::net_isolation) == Enforcement::strong);
+            CHECK(c->guarantees.strength(CapId::net_isolation)
+                  == (with_proxy ? Enforcement::partial : Enforcement::strong));
             CHECK(std::string{c->guarantees.mechanism(CapId::net_isolation)}
                       .find("no datagram sockets") != std::string::npos);
             if (with_proxy)   // the control: the box does reach its one route

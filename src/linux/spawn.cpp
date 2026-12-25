@@ -3,6 +3,7 @@
 #if defined(__linux__)
 
 #include <string_view>
+#include <atomic>
 #include <cerrno>
 #include <csignal>
 #include <cstdint>
@@ -138,6 +139,44 @@ std::string_view static_mechanism(const char* got) noexcept {
     return "child setup";
 }
 
+// ── the lifeline: how a box learns its supervisor is gone ──────────────────
+//
+// die_with_parent was PR_SET_PDEATHSIG in the guest, and the guest's parent
+// is the shepherd, not the supervisor: two processes of ours stand between
+// them and neither watched upward. SIGKILL the supervisor and every box it
+// had started kept running, reparented to init. (Measured: a `sleep` under
+// the shipped posture outlived a kill -9 of its supervisor, with and without
+// namespaces.)
+//
+// PDEATHSIG one level up is not the fix. It fires when the THREAD that forked
+// exits, and an embedder forks from a worker pool: the first idle worker to
+// be retired would take a healthy background job with it.
+//
+// A pipe has no such edge. The supervisor holds the only write end, for as
+// long as it lives and for no reason but that; every other holder is a child
+// of ours that closes its copy first thing. The read end reports a hangup
+// exactly when the supervisor PROCESS is gone, however it went. The shepherd
+// already wakes five times a second to forward signals, and looks then.
+struct Lifeline {
+    int rd = -1;
+    int wr = -1;
+    Lifeline() {
+        int p[2];
+        if (::pipe2(p, O_CLOEXEC) == 0) {
+            rd = p[0];
+            wr = p[1];
+        }
+    }
+};
+// made by the first spawn whose policy asks for it, and never closed. a
+// process that never asks never holds the pair.
+std::atomic<bool> g_lifeline_made{false};
+const Lifeline& lifeline() {
+    static const Lifeline l;
+    g_lifeline_made.store(true, std::memory_order_release);
+    return l;
+}
+
 }  // namespace
 
 Result<Spawned> spawn_in(const Plan& plan, const Command& cmd, const cgroup::Group& cg) {
@@ -198,6 +237,10 @@ Result<Spawned> spawn_in(const Plan& plan, const Command& cmd, const cgroup::Gro
     // can be reused between exit and wait, and we would be signalling a
     // stranger. fall back only if the kernel refuses.
     int pidfd = -1;
+    // only a policy that asked to die with its parent is tied to us.
+    const int life_rd = plan.has(OpCode::die_with_parent) ? lifeline().rd : -1;
+    const int life_wr =
+        g_lifeline_made.load(std::memory_order_acquire) ? lifeline().wr : -1;
     // where this process's argv strings live. the in-namespace shepherd is a
     // fork of us that never execs, so the guest could read the supervisor's
     // command line from /proc/1/cmdline; the shepherd blanks this range. read
@@ -299,6 +342,10 @@ Result<Spawned> spawn_in(const Plan& plan, const Command& cmd, const cgroup::Gro
 
         ::close(report[0]);
         if (use_cgroup) ::close(gate[1]);
+        // our copy of the lifeline's write end, before anything is forked:
+        // one left open in a waiter would hold the line up after the
+        // supervisor is gone, which is the one thing it must not do.
+        if (life_wr >= 0) ::close(life_wr);
 
         // tell the plan which fds to spare when it closes inherited descriptors.
         // without this the close takes our own failure channel with it, and every
@@ -362,21 +409,29 @@ Result<Spawned> spawn_in(const Plan& plan, const Command& cmd, const cgroup::Gro
         // guest's stdin pipe held there means the guest never reads EOF, and
         // a long-lived child (an MCP server) cannot be told to finish.
         int shepherd_keep_fd = -1;
-        // close every fd >= 3 except `keep`. raw close_range (5.9+); a loop
-        // where it is missing. async-signal-safe either way.
-        auto close_inherited = [](int keep) {
+        // close every fd >= 3 except `keep` and `keep2`. raw close_range
+        // (5.9+); a loop where it is missing. async-signal-safe either way.
+        auto close_inherited = [](int keep, int keep2 = -1) {
             constexpr long kSysCloseRange = 436;
             constexpr unsigned kMax = ~0u;
+            int lo = keep < keep2 ? keep : keep2;   // the smaller, maybe -1
+            int hi = keep < keep2 ? keep2 : keep;
+            if (lo < 3) lo = -1;
+            if (hi < 3) hi = -1;
+            if (lo < 0) { lo = hi; hi = -1; }       // at most `lo` alone
+            if (lo == hi) hi = -1;
             bool ok = true;
-            if (keep > 3)
-                ok = ::syscall(kSysCloseRange, 3u, static_cast<unsigned>(keep - 1), 0u) == 0;
-            if (ok) {
-                const unsigned from = keep >= 3 ? static_cast<unsigned>(keep + 1) : 3u;
-                ok = ::syscall(kSysCloseRange, from, kMax, 0u) == 0;
+            unsigned from = 3;
+            for (int k : {lo, hi}) {
+                if (k < 0) continue;
+                if (ok && static_cast<unsigned>(k) > from)
+                    ok = ::syscall(kSysCloseRange, from, static_cast<unsigned>(k - 1), 0u) == 0;
+                from = static_cast<unsigned>(k) + 1;
             }
+            if (ok) ok = ::syscall(kSysCloseRange, from, kMax, 0u) == 0;
             if (!ok)
                 for (int fd = 3; fd < 4096; ++fd)
-                    if (fd != keep) ::close(fd);
+                    if (fd != keep && fd != keep2) ::close(fd);
         };
         // the waiting processes also hold the CALLER's stdin/stdout/stderr
         // (0-2 are below the sweep). a caller whose own stdout is a pipe --
@@ -515,7 +570,7 @@ Result<Spawned> spawn_in(const Plan& plan, const Command& cmd, const cgroup::Gro
                 if (guest > 0) {
                     ::close(report[1]);
                     drop_stdio();
-                    close_inherited(shepherd_keep_fd);
+                    close_inherited(shepherd_keep_fd, life_rd);
                     // blank the argv we inherited, so /proc/1/cmdline inside the
                     // sandbox reads empty instead of the supervisor's command
                     // line. plain stores, no libc: we are post-fork.
@@ -549,6 +604,19 @@ Result<Spawned> spawn_in(const Plan& plan, const Command& cmd, const cgroup::Gro
                             ::_exit(WIFEXITED(wst) ? WEXITSTATUS(wst) : 1);
                         }
                         if (r < 0 && errno != EINTR) ::_exit(1);
+                        // the supervisor is gone (see Lifeline): so is the
+                        // box. the guest leads its own group when the policy
+                        // gave it a session, so take the group; in a pid
+                        // namespace we are pid 1 and our exit takes the rest,
+                        // a daemon that left the group included.
+                        if (life_rd >= 0) {
+                            struct pollfd lp{life_rd, 0, 0};
+                            if (::poll(&lp, 1, 0) > 0 && (lp.revents & (POLLHUP | POLLERR))) {
+                                ::syscall(SYS_kill, -guest, SIGKILL);
+                                ::syscall(SYS_kill, guest, SIGKILL);
+                                ::_exit(128 + SIGKILL);
+                            }
+                        }
                         struct timespec tick{0, 200'000'000};
                         const long sig = ::syscall(SYS_rt_sigtimedwait, &stop_set, nullptr,
                                                    &tick, kSigsetBytes);

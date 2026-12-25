@@ -1426,13 +1426,21 @@ Result<Compiled> compile(const Policy<Sealed>& policy, const HostCapabilities& h
             b.op(OpCode::landlock_net_rule,
                  LandlockNetRuleOp{kLlConnectTcp, d.host_proxy_port, {}});
             const bool udp_landlock = (handled_net & kLlConnectSendUdp) != 0;
-            report.record(CapId::net_isolation,
-                          udp_landlock || refuse_dgram ? Enforcement::strong
-                                                       : Enforcement::partial,
-                          udp_landlock ? "landlock net: proxy port only (tcp+udp)"
-                          : refuse_dgram ? "landlock net: proxy port only (tcp) "
+            // PARTIAL, whatever the abi. a landlock net rule names a PORT and
+            // nothing else: the guest may connect to the proxy on 127.0.0.1,
+            // and equally to that port number on any other address. measured:
+            // from the box, <lan-ip>:<proxy-port> answered "connection
+            // refused" (it got there) where every other port was EACCES. the
+            // proxy's address filter and host allowlist are therefore
+            // advisory for a guest that dials direct, to whoever listens on
+            // that one port. no datagrams and no other port is still most of
+            // a wall, and it is not the wall a network namespace is.
+            report.record(CapId::net_isolation, Enforcement::partial,
+                          udp_landlock ? "landlock net: one port, any address (tcp+udp)"
+                          : refuse_dgram ? "landlock net: one port, any address (tcp) "
                                            "+ seccomp: no datagram sockets"
-                                         : "landlock net: proxy port only (tcp; udp unmediated)");
+                                         : "landlock net: one port, any address "
+                                           "(tcp; udp unmediated)");
             net_fully_enforced = false;   // reported here, not as per-port rules
         } else if (landlock_net_deny) {
             // handled, no grants: every TCP connect/bind (and UDP on abi 10+)
