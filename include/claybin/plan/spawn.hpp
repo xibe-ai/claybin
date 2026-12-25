@@ -107,4 +107,11 @@ Result<Spawned> spawn_in(const Plan& plan, const Command& cmd, const cgroup::Gro
 inline constexpr int kExitPlanFailed = 126;
 inline constexpr int kExitExecFailed = 127;
 
+
+// spawn() opens one pipe on first use and keeps it for the life of the
+// process: the lifeline a box watches to learn its supervisor is gone. this
+// opens it now, so a caller that counts its descriptors around a spawn can
+// take the baseline after. linux only; nothing else needs it.
+void open_process_fds();
+
 }  // namespace clay

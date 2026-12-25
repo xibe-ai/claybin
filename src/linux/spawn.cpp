@@ -3,7 +3,6 @@
 #if defined(__linux__)
 
 #include <string_view>
-#include <atomic>
 #include <cerrno>
 #include <csignal>
 #include <cstdint>
@@ -168,16 +167,18 @@ struct Lifeline {
         }
     }
 };
-// made by the first spawn whose policy asks for it, and never closed. a
-// process that never asks never holds the pair.
-std::atomic<bool> g_lifeline_made{false};
+// made by the first spawn and never closed: two descriptors for the life of
+// the process. every spawn has to know the write end to close it in its
+// children, and "was it made yet" would need shared state this library does
+// not keep; a function-local static is initialised once, by the language.
 const Lifeline& lifeline() {
     static const Lifeline l;
-    g_lifeline_made.store(true, std::memory_order_release);
     return l;
 }
 
 }  // namespace
+
+void open_process_fds() { (void)lifeline(); }
 
 Result<Spawned> spawn_in(const Plan& plan, const Command& cmd, const cgroup::Group& cg) {
     if (!cmd.program || !cmd.argv)
@@ -239,8 +240,7 @@ Result<Spawned> spawn_in(const Plan& plan, const Command& cmd, const cgroup::Gro
     int pidfd = -1;
     // only a policy that asked to die with its parent is tied to us.
     const int life_rd = plan.has(OpCode::die_with_parent) ? lifeline().rd : -1;
-    const int life_wr =
-        g_lifeline_made.load(std::memory_order_acquire) ? lifeline().wr : -1;
+    const int life_wr = lifeline().wr;
     // where this process's argv strings live. the in-namespace shepherd is a
     // fork of us that never execs, so the guest could read the supervisor's
     // command line from /proc/1/cmdline; the shepherd blanks this range. read

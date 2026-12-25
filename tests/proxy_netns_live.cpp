@@ -153,6 +153,7 @@ int main(int argc, char** argv) {
     // table must be exactly as it was. A MSG_PEEK over the report socket used
     // to install a second copy of the listener that nobody owned -- one fd
     // per spawn, until a long xibe session hit EMFILE (issue #158).
+    open_process_fds();   // the lifeline pipe: once per process, not per spawn
     const int fds_before = open_fds();
     int out[2], portpipe[2];
     if (::pipe(out) < 0) return finish("proxy_netns_live");
