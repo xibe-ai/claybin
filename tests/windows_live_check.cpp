@@ -154,6 +154,13 @@ int main() {
     // every "is it blocked" test and is still useless. the guest must RUN.
     CHECK_EQ(run_in(*c, "exit 0"), 0);
 
+    // the child is IN the AppContainer: its token carries a package SID
+    // (S-1-15-2-...). every other check in this file also passes for a plain
+    // unprivileged child -- a normal user cannot write C:\\Windows either --
+    // which is how a spawn that never attached its attribute list went
+    // unnoticed.
+    CHECK_EQ(run_in(*c, "whoami /groups | findstr /c:\"S-1-15-2-\" >nul"), 0);
+
     // -- the write wall holds ----------------------------------------------
     // writing inside the grant works -- the file must land IN the granted
     // workdir, which is exactly what run_in pins as the child's cwd.
