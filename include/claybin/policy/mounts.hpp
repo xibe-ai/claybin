@@ -562,7 +562,17 @@ class MountPlan {
             at = i;
             switch (m.kind) {
                 case MountKind::bind_ro:
-                    grant(m.dest, FileRights::exec());  // read + execute
+                    // read + execute. ONE exception: the whole host tree. a
+                    // read-only bind of `/` is "may read the machine's
+                    // files", and read() carries the right to connect to a
+                    // unix socket found there -- which on `/` is every daemon
+                    // the host runs (the session bus, docker.sock). a
+                    // narrower bind of a directory that holds a socket still
+                    // grants it, on purpose: rights add down the tree.
+                    grant(m.dest, path::normalize(m.dest) == "/"
+                                      ? FileRights{FileRights::exec().bits() &
+                                                   ~FileRights::kConnectUnix}
+                                      : FileRights::exec());
                     break;
                 case MountKind::bind:
                 case MountKind::bind_dev:

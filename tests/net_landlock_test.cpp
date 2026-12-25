@@ -115,6 +115,14 @@ int try_open_rw(const char* path) {
     return 0;
 }
 
+// landlock's TCP rules do not see an MPTCP socket; the filter must refuse it.
+int try_mptcp() {
+    const int s = ::socket(AF_INET, SOCK_STREAM, 262 /* IPPROTO_MPTCP */);
+    if (s < 0) return 1;
+    ::close(s);
+    return 0;
+}
+
 int run_attack(const char* name, std::uint16_t open_port, std::uint16_t other_port,
                const char* path) {
     if (!std::strcmp(name, "tcp_proxy")) return try_tcp(open_port) == 0 ? 42 : 1;   // control
@@ -122,6 +130,7 @@ int run_attack(const char* name, std::uint16_t open_port, std::uint16_t other_po
     if (!std::strcmp(name, "udp")) return try_udp();
     if (!std::strcmp(name, "udp_flags")) return try_udp_flags();
     if (!std::strcmp(name, "ping")) return try_ping();
+    if (!std::strcmp(name, "mptcp")) return try_mptcp();
     if (!std::strcmp(name, "unix")) return try_unix(path);
     if (!std::strcmp(name, "socketpair")) return try_socketpair();
     if (!std::strcmp(name, "scratch")) return try_scratch(path);
@@ -268,6 +277,7 @@ int main(int argc, char** argv) {
             CHECK(attack(*c, self, "unix", proxy_port, other_port, sock.c_str()) == 1);
             CHECK(attack(*c, self, "udp", proxy_port, other_port) == 1);
             CHECK(attack(*c, self, "udp_flags", proxy_port, other_port) == 1);
+            CHECK(attack(*c, self, "mptcp", proxy_port, other_port) == 1);
         }
         // The attack is real: the same host and the same connect, with unix
         // sockets asked for, gets through -- landlock at abi 4 is not what

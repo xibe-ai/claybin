@@ -1007,7 +1007,15 @@ Status Plan::apply_range(Phase first, Phase last, ApplyFds& fds) const {
                 if (sys(SYS_mount, reinterpret_cast<long>(src), reinterpret_cast<long>(tgt),
                         reinterpret_cast<long>(fst), static_cast<long>(flags),
                         reinterpret_cast<long>(dat)) < 0) {
-                    if (!optional) return die(Errc::permission_denied, "mount", errno);
+                    // "optional" means the thing may not be THERE: a source
+                    // the host lacks, or the half of a mask that does not fit
+                    // (a tmpfs over a file, a file over a directory). it
+                    // never meant "may fail": any other errno on a mask is a
+                    // secret left readable, and on a read-only bind a path
+                    // left out or left writable, with the report still saying
+                    // strong. those end the spawn.
+                    const bool absent = errno == ENOENT || errno == ENOTDIR || errno == EISDIR;
+                    if (!optional || !absent) return die(Errc::permission_denied, "mount", errno);
                 }
                 return true;
             }

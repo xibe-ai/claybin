@@ -1599,6 +1599,11 @@ Result<Compiled> compile(const Policy<Sealed>& policy, const HostCapabilities& h
 #if defined(__x86_64__) || defined(__aarch64__)
             sys.deny_arg32(kSocketNr, 2, 1 /* IPPROTO_ICMP */, SysAction::errno_, 13);
             sys.deny_arg32(kSocketNr, 2, 58 /* IPPROTO_ICMPV6 */, SysAction::errno_, 13);
+            // MPTCP. a stream socket landlock's TCP rules do not see at all:
+            // measured on abi 11, socket(AF_INET, SOCK_STREAM, IPPROTO_MPTCP)
+            // connected to 1.1.1.1:443 from a box whose only grant was the
+            // proxy port. nothing a build does needs it.
+            sys.deny_arg32(kSocketNr, 2, 262 /* IPPROTO_MPTCP */, SysAction::errno_, 13);
 #endif
         }
         // the two doors named where refuse_unix and refuse_dgram are decided.
@@ -1672,6 +1677,8 @@ Result<Compiled> compile(const Policy<Sealed>& policy, const HostCapabilities& h
             compat_sys->deny_arg32(359 /* socket */, 2, 1 /* IPPROTO_ICMP */,
                                    SysAction::errno_, 13);
             compat_sys->deny_arg32(359 /* socket */, 2, 58 /* IPPROTO_ICMPV6 */,
+                                   SysAction::errno_, 13);
+            compat_sys->deny_arg32(359 /* socket */, 2, 262 /* IPPROTO_MPTCP */,
                                    SysAction::errno_, 13);
         }
         if (refuse_unix && compat_sys)

@@ -300,7 +300,14 @@ int main() {
             FsAuthority fs;
             for (const auto& m : plan.mounts()) {
                 switch (m.kind) {
-                    case MountKind::bind_ro: fs.grant(m.dest, FileRights::exec()); break;
+                    case MountKind::bind_ro:
+                        // the whole host tree read-only carries no right to
+                        // connect to its sockets (see implied_authority)
+                        fs.grant(m.dest, path::normalize(m.dest) == "/"
+                                             ? FileRights{FileRights::exec().bits() &
+                                                          ~FileRights::kConnectUnix}
+                                             : FileRights::exec());
+                        break;
                     case MountKind::bind:
                     case MountKind::bind_dev: fs.grant(m.dest, FileRights::all()); break;
                     case MountKind::tmpfs: fs.grant(m.dest, FileRights::scratch()); break;
